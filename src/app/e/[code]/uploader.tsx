@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
-import { completeUpload, reserveUpload } from "./upload-actions";
+import { completeUpload, getUploadStatus, reserveUpload } from "./upload-actions";
 
 // Same limits as lib/media.ts; the server checks again.
 const ACCEPT = "image/jpeg,image/png";
@@ -18,7 +18,15 @@ type Item = {
   error?: string;
   final?: boolean; // retrying won't help
   mediaId?: string; // reservation, reused on retry
+  slow?: boolean; // still processing after the polling window
 };
+
+/** Waits between status checks: quick at first, then every 3 s. */
+const POLL_DELAYS_MS = [1000, 1500, 2000, 2500];
+const POLL_STEADY_MS = 3000;
+const POLL_FOR_MS = 3 * 60 * 1000;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** PUT with upload progress (fetch can't report it). */
 function put(url: string, file: File, onProgress: (p: number) => void): Promise<boolean> {
@@ -65,14 +73,34 @@ export function Uploader({ code, remaining }: { code: string; remaining: number 
       return;
     }
 
-    update(item.id, { state: "processing", progress: 1 });
+    update(item.id, { state: "processing", progress: 1, slow: false });
     const done = await completeUpload(code, reserved.mediaId);
     if (!done.ok) {
       update(item.id, { state: "error", error: done.error, final: done.final });
       return;
     }
-    update(item.id, { state: "done" });
-    router.refresh(); // show it in "Your photos" and update the count
+    // The server processes it in the background; follow along without
+    // holding an upload slot, so the next file starts now.
+    void follow(item.id, reserved.mediaId);
+  }
+
+  async function follow(id: number, mediaId: string) {
+    const start = Date.now();
+    for (let i = 0; Date.now() - start < POLL_FOR_MS; i++) {
+      await sleep(POLL_DELAYS_MS[i] ?? POLL_STEADY_MS);
+      const status = await getUploadStatus(code, mediaId).catch(() => null);
+      if (!status) continue; // network blip: keep checking
+      if (!status.ok) {
+        update(id, { state: "error", error: status.error, final: status.final ?? true });
+        return;
+      }
+      if (status.state === "ready") {
+        update(id, { state: "done" });
+        router.refresh(); // show it in "Your photos" and update the count
+        return;
+      }
+    }
+    update(id, { slow: true });
   }
 
   function pump() {
@@ -119,7 +147,8 @@ export function Uploader({ code, remaining }: { code: string; remaining: number 
     if (input.current) input.current.value = "";
   }
 
-  const busy = items.some((it) => it.state === "queued" || it.state === "uploading" || it.state === "processing");
+  // Only sending needs the page; processing carries on without it.
+  const busy = items.some((it) => it.state === "queued" || it.state === "uploading");
 
   return (
     <div className="space-y-4">
@@ -170,7 +199,8 @@ export function Uploader({ code, remaining }: { code: string; remaining: number 
                     role={it.state === "error" ? "alert" : undefined}
                   >
                     {it.state === "queued" && "Waiting…"}
-                    {it.state === "processing" && "Finishing…"}
+                    {it.state === "processing" &&
+                      (it.slow ? "Still processing. It will appear in Your photos soon." : "Finishing…")}
                     {it.state === "done" && "Added ✓"}
                     {it.state === "error" && it.error}
                   </p>

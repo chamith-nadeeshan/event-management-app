@@ -1,4 +1,5 @@
 import { signDownload } from "@/lib/r2";
+import { TOO_MANY, withinLimit } from "@/lib/rate-limit";
 import { apiError, clientForBearer, UUID_PATTERN } from "@/lib/supabase/bearer";
 
 // Organizer gallery for the mobile app: the event's ready photos, newest
@@ -26,6 +27,9 @@ type Row = {
 export async function GET(request: Request, ctx: RouteContext<"/api/events/[id]/photos">) {
   const db = clientForBearer(request);
   if (!db) return Response.json({ error: "UNAUTHORIZED" }, { status: 401 });
+  if (!(await withinLimit("galleryApi", request.headers))) {
+    return Response.json({ error: "RATE_LIMITED", message: TOO_MANY }, { status: 429, headers: { "Retry-After": "60" } });
+  }
 
   const { id } = await ctx.params;
   const query = new URL(request.url).searchParams;

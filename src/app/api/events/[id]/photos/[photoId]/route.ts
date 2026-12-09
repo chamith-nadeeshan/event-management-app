@@ -1,4 +1,5 @@
 import { deleteObjects } from "@/lib/r2";
+import { TOO_MANY, withinLimit } from "@/lib/rate-limit";
 import { apiError, clientForBearer, UUID_PATTERN } from "@/lib/supabase/bearer";
 
 // Organizer deletes one photo: the database row first (as the organizer, so
@@ -6,6 +7,9 @@ import { apiError, clientForBearer, UUID_PATTERN } from "@/lib/supabase/bearer";
 export async function DELETE(request: Request, ctx: RouteContext<"/api/events/[id]/photos/[photoId]">) {
   const db = clientForBearer(request);
   if (!db) return Response.json({ error: "UNAUTHORIZED" }, { status: 401 });
+  if (!(await withinLimit("galleryApi", request.headers))) {
+    return Response.json({ error: "RATE_LIMITED", message: TOO_MANY }, { status: 429, headers: { "Retry-After": "60" } });
+  }
 
   const { photoId } = await ctx.params;
   if (!UUID_PATTERN.test(photoId)) return Response.json({ error: "BAD_REQUEST" }, { status: 400 });

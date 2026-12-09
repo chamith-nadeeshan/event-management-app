@@ -1,21 +1,28 @@
 "use server";
 
-import { sha256Hex, slimOriginal } from "@/lib/image-slim";
-import { ACCEPTED_TYPES, MAX_UPLOAD_BYTES, makeDerivatives, type AcceptedType } from "@/lib/media";
+import { after } from "next/server";
+import { ACCEPTED_TYPES, MAX_UPLOAD_BYTES, type AcceptedType } from "@/lib/media";
 import { readGuestTokens } from "@/lib/guest-session";
-import { deleteObjects, getObjectBytes, objectSize, putObject, signUpload } from "@/lib/r2";
+import { claimAndProcess, MAX_ATTEMPTS } from "@/lib/process-upload";
+import { deleteObjects, objectSize, signUpload } from "@/lib/r2";
+import { TOO_MANY, withinLimit } from "@/lib/rate-limit";
 import { createAdminClient } from "@/lib/supabase/admin";
 
-// Guest upload steps (supabase/migrations/20261209020000_media_assets.sql).
-// The browser asks for a slot, PUTs the file to R2 with the signed URL, then
-// asks the server to finish. Every check happens here or in the database;
-// nothing the browser says about the file is trusted.
+// Guest upload steps (supabase/migrations/20261209020000_media_assets.sql and
+// 20261210000000_background_processing_rate_limits.sql). The browser asks for
+// a slot, PUTs the file to R2 with the signed URL, then asks the server to
+// finish: the server checks the file arrived and answers at once; thumbnails,
+// slimming and the duplicate check run after the response (lib/process-upload)
+// and the browser follows along with getUploadStatus. Every check happens here
+// or in the database; nothing the browser says about the file is trusted.
 
 type Failure = { ok: false; error: string; final?: boolean; sessionInvalid?: boolean };
 
 export type ReserveResult = { ok: true; mediaId: string; uploadUrl: string; remaining: number } | Failure;
 
 export type CompleteResult = { ok: true } | Failure;
+
+export type UploadStatus = { ok: true; state: "processing" | "ready" } | Failure;
 
 // The database raises these codes as the error message. `final` errors won't
 // go away on retry.
@@ -30,6 +37,9 @@ const ERRORS: Record<string, { error: string; final?: boolean }> = {
   ALLOWANCE_USED: { error: "You've used all your photos for this event.", final: true },
   UPLOAD_EXPIRED: { error: "This upload took too long. Try again." },
   DUPLICATE_PHOTO: { error: "This photo is already in the event.", final: true },
+  NOT_A_PHOTO: { error: "This file isn't a photo we can use.", final: true },
+  PROCESSING_FAILED: { error: "We couldn't process this photo. Try adding it again.", final: true },
+  RATE_LIMITED: { error: TOO_MANY },
 };
 
 const CODE_PATTERN = /^[A-Za-z0-9_-]{22}$/;
@@ -62,11 +72,6 @@ async function withGuestToken<T extends { ok: true } | Failure>(
   return last;
 }
 
-/** events/E/originals/M.jpg -> events/E/<kind>/M.webp */
-function derivedKey(originalKey: string, kind: "thumbnails" | "optimized") {
-  return originalKey.replace("/originals/", `/${kind}/`).replace(/\.[a-z]+$/, ".webp");
-}
-
 export async function reserveUpload(
   code: string,
   file: { type: string; size: number; retryId?: string },
@@ -75,6 +80,7 @@ export async function reserveUpload(
   if (!Number.isInteger(file.size) || file.size < 1) return mapError({ message: "EMPTY_FILE" }, "reserve");
   if (file.size > MAX_UPLOAD_BYTES) return mapError({ message: "FILE_TOO_LARGE" }, "reserve");
   const retryId = file.retryId && UUID_PATTERN.test(file.retryId) ? file.retryId : null;
+  if (!(await withinLimit("reserve"))) return mapError({ message: "RATE_LIMITED" }, "reserve");
 
   return withGuestToken(code, async (token): Promise<ReserveResult> => {
     const { data, error } = await createAdminClient().rpc("reserve_guest_upload", {
@@ -97,6 +103,7 @@ export async function reserveUpload(
 
 export async function completeUpload(code: string, mediaId: string): Promise<CompleteResult> {
   if (!UUID_PATTERN.test(mediaId)) return mapError({ message: "UPLOAD_EXPIRED" }, "complete");
+  if (!(await withinLimit("complete"))) return mapError({ message: "RATE_LIMITED" }, "complete");
 
   return withGuestToken(code, async (token): Promise<CompleteResult> => {
     const db = createAdminClient();
@@ -111,61 +118,59 @@ export async function completeUpload(code: string, mediaId: string): Promise<Com
     // Not there (yet): the transfer failed. Keep the reservation for a retry.
     const size = await objectSize(pending.original_key);
     if (size === null) return { ok: false, error: "The upload didn't finish. Try again." };
-
-    const fail = async (reason: string) => {
-      console.warn("Rejected upload", mediaId, reason);
-      await deleteObjects([pending.original_key]);
-      await db.rpc("mark_media_failed", { p_media_id: mediaId });
-      return { ok: false as const, error: "This file isn't a photo we can use.", final: true };
-    };
     // The signed URL fixes the size, so a mismatch means something is wrong.
-    if (size !== pending.byte_size) return fail(`size ${size} != ${pending.byte_size}`);
-
-    const uploaded = await getObjectBytes(pending.original_key);
-    let derivatives;
-    try {
-      derivatives = await makeDerivatives(uploaded, pending.mime_type);
-    } catch (e) {
-      return fail(e instanceof Error ? e.message : String(e));
+    if (size !== pending.byte_size) {
+      console.warn("Rejected upload", mediaId, `size ${size} != ${pending.byte_size}`);
+      await deleteObjects([pending.original_key]);
+      await db.rpc("mark_media_failed", { p_media_id: mediaId, p_reason: "NOT_A_PHOTO" });
+      return mapError({ message: "NOT_A_PHOTO" }, "complete");
     }
 
-    // Lossless savings (same pixels; see lib/image-slim.ts). The checksum of
-    // what we store detects the same photo uploaded twice to this event.
-    const original = await slimOriginal(uploaded, pending.mime_type);
-    const checksum = sha256Hex(original.bytes);
-    if (original.changed) await putObject(pending.original_key, original.bytes, pending.mime_type);
-
-    // Write the copies first, so a photo is never marked ready without them.
-    // Same layout the database uses (media_key()); checked below.
-    const thumbnailKey = derivedKey(pending.original_key, "thumbnails");
-    const optimizedKey = derivedKey(pending.original_key, "optimized");
-    await Promise.all([
-      putObject(thumbnailKey, derivatives.thumbnail, "image/webp"),
-      putObject(optimizedKey, derivatives.optimized, "image/webp"),
-    ]);
-
-    const ready = await db.rpc("mark_media_ready", {
-      p_media_id: mediaId,
-      p_width: derivatives.width,
-      p_height: derivatives.height,
-      p_checksum: checksum,
-      p_stored_bytes: original.bytes.length,
-    });
-    const keys = (ready.data as { thumbnail_key: string; optimized_key: string }[] | null)?.[0];
-    if (ready.error || !keys) {
-      const message = ready.error?.message;
-      // Duplicate or event deleted meanwhile: nothing of this upload is kept.
-      if (message === "DUPLICATE_PHOTO" || message === "EVENT_UNAVAILABLE") {
-        await deleteObjects([pending.original_key, thumbnailKey, optimizedKey]);
-        await db.rpc("mark_media_failed", { p_media_id: mediaId });
-      } else {
-        await deleteObjects([thumbnailKey, optimizedKey]);
-      }
-      return mapError(ready.error, "mark_media_ready");
-    }
-    if (keys.thumbnail_key !== thumbnailKey || keys.optimized_key !== optimizedKey) {
-      console.error("Derived key mismatch", keys, thumbnailKey, optimizedKey);
-    }
+    // Answer now; process after the response. A second call while it runs
+    // (retry, double click) claims nothing and changes nothing.
+    after(() => processInBackground(mediaId));
     return { ok: true };
+  });
+}
+
+async function processInBackground(mediaId: string) {
+  try {
+    await claimAndProcess(mediaId);
+  } catch (e) {
+    console.error("Background processing crashed", mediaId, e);
+  }
+}
+
+/**
+ * Where an upload stands. Restarts processing that stalled (the server
+ * running it stopped), up to three attempts in all.
+ */
+export async function getUploadStatus(code: string, mediaId: string): Promise<UploadStatus> {
+  if (!UUID_PATTERN.test(mediaId)) return mapError({ message: "UPLOAD_EXPIRED" }, "status");
+
+  return withGuestToken(code, async (token): Promise<UploadStatus> => {
+    const { data, error } = await createAdminClient().rpc("get_guest_upload_status", {
+      p_code: code,
+      p_token: token,
+      p_media_id: mediaId,
+    });
+    type Row = {
+      status: string;
+      failure_reason: string | null;
+      processing_started_at: string | null;
+      processing_attempts: number;
+    };
+    const row = (data as Row[] | null)?.[0];
+    if (error || !row) return mapError(error, "get_guest_upload_status");
+
+    if (row.status === "ready") return { ok: true, state: "ready" };
+    if (row.status === "failed") {
+      return mapError({ message: row.failure_reason ?? "PROCESSING_FAILED" }, "status");
+    }
+    const started = row.processing_started_at ? Date.parse(row.processing_started_at) : null;
+    if (started !== null && Date.now() - started > 120_000 && row.processing_attempts < MAX_ATTEMPTS) {
+      after(() => processInBackground(mediaId));
+    }
+    return { ok: true, state: "processing" };
   });
 }

@@ -3,7 +3,8 @@
 import { refresh } from "next/cache";
 import { z } from "zod";
 import { addGuestToken } from "@/lib/guest-session";
-import { createClient } from "@/lib/supabase/server";
+import { TOO_MANY, withinLimit } from "@/lib/rate-limit";
+import { createAdminClient } from "@/lib/supabase/admin";
 
 export type JoinFormState = {
   error?: string;
@@ -47,8 +48,11 @@ export async function joinEvent(
     return { fieldErrors, values: { displayName } };
   }
 
-  const supabase = await createClient();
-  const { data, error } = await supabase.rpc("join_event", {
+  if (!(await withinLimit("join"))) return { error: TOO_MANY, values: { displayName } };
+
+  // Server key: join_event is server-only (migration 20261210010000), so the
+  // limit above can't be skipped by calling the database directly.
+  const { data, error } = await createAdminClient().rpc("join_event", {
     p_code: code,
     p_display_name: parsed.data.displayName,
     p_privacy_accepted: true,
